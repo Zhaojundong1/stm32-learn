@@ -298,3 +298,88 @@ Length 只数 “Length 字段自己后面” 的字节：Unit ID 1 字节 + PDU
 - 软复位后没等 MR bit7 清零就去写寄存器
 - Sn_PORT 的高低字节写反
 - Sn_CR 写完芯片自动清零，不用手动清
+
+# 第44节 TCP 基础（六）：W5500 收发与 Modbus TCP 拆包
+
+## 一、收数据三步
+
+- 读 Sn_RX_RSR(0x0026~0x0027) 看收到多少字节，连读两次一致才用
+- 从 RX 缓冲（socket0 的 BSB=0x03）偏移 Sn_RX_RD(0x0028~0x0029) 处读
+- Sn_RX_RD += 长度写回，再写 Sn_CR=0x40(RECV)
+
+## 二、发数据三步
+
+- 等 Sn_TX_FSR(0x0020~0x0021) 空闲字节 >= 要发的长度
+- 往 TX 缓冲（socket0 的 BSB=0x02）偏移 Sn_TX_WR(0x0024~0x0025) 处写
+- Sn_TX_WR += 长度写回，写 Sn_CR=0x20(SEND)，等命令位清零
+
+## 三、拼帧（解决粘包拆包）
+
+- W5500 只给字节流，不管帧边界
+- 收到的字节先追加到 rxbuf，维护 rxlen
+- rxlen >= 6：取 Length = (rxbuf[4]<<8)|rxbuf[5]，total = 6 + Length
+- rxlen < total 就等下次；rxlen >= total 就处理一帧，memmove 把剩的往前挪
+- Length < 2 或 total 超缓冲：当垃圾清空
+
+## 四、组应答帧
+
+- 事务 ID(2) 原样带回，协议 ID 填 0x0000
+- Length = Unit ID 1 + PDU 长；PDU = 功能码 + 字节数 + 数据
+- 03 读 4 个寄存器：Length=0x000B，整帧 17 字节
+- 应答示例：00 01 00 00 00 0B 02 03 08 00 6F 00 DE 01 4D 01 BC（111 222 333 444）
+
+## 五、状态机骨架
+
+- Sn_SR=0x14 LISTEN：等连接
+- Sn_SR=0x17 ESTABLISHED：收→拼帧→处理→发
+- Sn_SR=0x1C CLOSE_WAIT：DISCONNECT → 等 CLOSED → OPEN → INIT → LISTEN
+- 断开重连前把 rxlen 清 0
+
+## 六、先做本地假数据测试
+
+- 不接 RS485，F407 收到 03 请求直接回 4 个固定数 111 222 333 444
+- Modbus Poll TCP 连 192.168.1.50:502 能读出来，说明 TCP 这一段通了
+- 下一步再把请求交给 GateTask 转给 RTU 从机
+
+# 第45节 TCP 基础（七）：TcpTask 与 GateTask 用队列衔接
+
+## 一、为什么拆两个任务
+
+- TcpTask 只管 W5500：收字节、拼 MBAP、发应答
+- GateTask 只管 RS485：发 RTU、收 RTU、校验 CRC
+- 两者不直接调函数，用两个队列传结构体
+
+## 二、消息结构体
+
+- trans_id：MBAP 事务 ID，应答原样带回
+- unit_id：从机地址
+- pdu_len + pdu[253]：功能码+数据，PDU 上限 253 字节
+- status：0 成功，1 从机没回应/校验失败
+
+## 三、两个队列
+
+- q_tcp_req：TcpTask 发、GateTask 收
+- q_tcp_rsp：GateTask 发、TcpTask 收
+- xQueueCreate(4, sizeof(ModbusMsg_t))，发送是拷值不是传指针
+
+## 四、TcpTask 流程
+
+- 轮询 Sn_SR=0x17 时：Tcp_TryGetReq 拆请求 → 发 q_tcp_req → 等 q_tcp_rsp（1000ms）
+- 超时或 status=1：回异常应答 func|0x80 + 0x0B（网关目标设备无响应）
+- 正常：装 MBAP（事务ID原样、协议0、Length=1+pdu_len、Unit原样），W5500_Send
+- Sn_SR=0x1C：DISCONNECT → CLOSED → 清 rxlen → OPEN → INIT → LISTEN
+
+## 五、GateTask 流程
+
+- 永久等 q_tcp_req
+- 调 RTU 收发：从机地址=unit_id，帧=addr+PDU+CRC
+- 成功填应答 PDU、status=0；失败 status=1
+- 发 q_tcp_rsp
+
+## 六、参数与注意
+
+- 队列深度 4，结构体约 258 字节，两条队列共约 2KB
+- 栈：TcpTask 给 1024 字（4KB），GateTask 给 768 字（3KB），堆 32KB 够
+- 轮询间隔 5ms；等应答阻塞时 W5500 硬件仍自己回 ACK
+- Modbus Poll 是一问一答，队列深度 4 足够
+- unit_id=0xF0 留给网关诊断区，以后 TcpTask 本地处理
